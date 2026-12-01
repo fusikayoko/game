@@ -232,6 +232,7 @@ function addScore(n){
 }
 
 /* ================= 武器 ================= */
+ var homingMissiles = [];
 var WEAPONS = {
   pistol: {
     name: '手枪', cd: 0.085, color: C.cyan,
@@ -242,18 +243,29 @@ var WEAPONS = {
     }
   },
   shotgun: {
-    name: '霰弹枪', cd: 0.3, color: C.amber,
-    fire: function(a, lv){
-      var n = 5 + lv * 2;
-      if (S.rapid > 0) n += 1;
-      for (var i = 0; i < n; i++){
-        var off = (i - (n - 1) / 2) * 0.085 + rand(-0.02, 0.02);
-        fireBullet(a + off, 880, 1, 0, 0.4);
-      }
-      S.shake = Math.min(18, S.shake + 2.5);
-      beep(250, 0.07, 'square', 0.05);
+  name: '霰弹枪', cd: 0.3, color: C.amber,
+  fire: function(a, lv){
+    var n = 8 + lv * 3;
+    if (S.rapid > 0) n += 1;
+    for (var i = 0; i < n; i++){
+      var off = (i - (n - 1) / 2) * 0.085 + rand(-0.02, 0.02);
+      fireBullet(a + off, 1000, 3, 0, 0.4);
     }
-  },
+    // 🌟 新增：如果武器达到 5 级，额外发射 2 枚追踪飞弹！
+    if (lv >= 5) {
+      for (var j = 0; j < 2; j++) {
+        homingMissiles.push({
+          x: player.x, y: player.y,
+          vx: Math.cos(a) * 200 + rand(-100, 100),
+          vy: Math.sin(a) * 200 + rand(-100, 100),
+          speed: 600, dmg: 20, life: 3.5
+        });
+      }
+    }
+    S.shake = Math.min(18, S.shake + 2.5);
+    beep(250, 0.07, 'square', 0.05);
+  }
+},
   knife: {
     name: '小刀', cd: 0.22, color: C.pink,
     fire: function(a, lv){ meleeSwing(a, lv); }
@@ -1483,7 +1495,62 @@ try {
     for (var si = 0; si < steps; si++) update(1 / 60);
   }
 } catch(e){}
+/* ===== 追踪飞弹引擎注入 ===== */
+var _origUpdate = update;
+update = function(dt) {
+    _origUpdate(dt);
+    for (var i = homingMissiles.length - 1; i >= 0; i--) {
+        var m = homingMissiles[i];
+        m.life -= dt;
+        if (m.life <= 0) { homingMissiles.splice(i, 1); continue; }
 
+        var closest = null, minDist = Infinity;
+        for (var j = 0; j < enemies.length; j++) {
+            var e = enemies[j];
+            var d = Math.hypot(e.x - m.x, e.y - m.y);
+            if (d < minDist) { minDist = d; closest = e; }
+        }
+        if (closest) {
+            var ang = Math.atan2(closest.y - m.y, closest.x - m.x);
+            var tvx = Math.cos(ang) * m.speed;
+            var tvy = Math.sin(ang) * m.speed;
+            m.vx += (tvx - m.vx) * 8 * dt;
+            m.vy += (tvy - m.vy) * 8 * dt;
+        }
+        m.x += m.vx * dt;
+        m.y += m.vy * dt;
+
+        for (var k = enemies.length - 1; k >= 0; k--) {
+            var e = enemies[k];
+            if (Math.hypot(e.x - m.x, e.y - m.y) < e.r + 10) {
+                e.hp -= m.dmg;
+                e.flash = 1;
+                if (e.hp <= 0) killEnemy(k);
+                boom(m.x, m.y, C.pink, 15, true);
+                homingMissiles.splice(i, 1);
+                break;
+            }
+        }
+    }
+};
+
+var _origRender = render;
+render = function() {
+    _origRender();
+    for (var i = 0; i < homingMissiles.length; i++) {
+        var m = homingMissiles[i];
+        ctx.beginPath();
+        ctx.arc(m.x, m.y, 6, 0, TAU);
+        ctx.fillStyle = C.pink;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(m.x, m.y);
+        ctx.lineTo(m.x - m.vx * 0.05, m.y - m.vy * 0.05);
+        ctx.strokeStyle = rgba(C.pink, 0.6);
+        ctx.lineWidth = 4;
+        ctx.stroke();
+    }
+};
 requestAnimationFrame(frame);
 
 })();
