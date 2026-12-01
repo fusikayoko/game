@@ -7,27 +7,29 @@
 <style>
   body { margin: 0; background: #05080a; overflow: hidden; color: #fff; font-family: monospace; }
   canvas { display: block; width: 100vw; height: 100vh; }
-  #log { position: fixed; left: 10px; bottom: 10px; width: 300px; height: 120px; background: rgba(0,0,0,0.8); border-left: 2px solid #00f0ff; padding: 10px; font-size: 12px; display: flex; flex-direction: column-reverse; }
+  #log { position: fixed; left: 10px; bottom: 10px; width: 300px; height: 120px; background: rgba(0,0,0,0.8); border-left: 2px solid #00f0ff; padding: 10px; font-size: 12px; display: flex; flex-direction: column-reverse; pointer-events:none; }
   .msg { margin-bottom: 4px; color: #aaa; }
   .msg.atk { color: #00f0ff; } .msg.def { color: #ff4655; } .msg.item { color: #ffb800; }
 </style>
 </head>
 <body>
 <canvas id="cvs"></canvas>
-<div id="log"><div class="msg item">> 战术行动开始，视线已锁定。</div></div>
+<div id="log"><div class="msg item">> 战术雷达已启动。缓慢推进中...</div></div>
 <script>
-window.onerror = function(m) { document.getElementById('log').innerHTML = "<div class='msg def'>崩溃: "+m+"</div>"; return false; };
+window.onerror = function(m) { document.getElementById('log').innerHTML = "<div class='msg def'>错误: "+m+"</div>"; return false; };
 const cvs = document.getElementById('cvs'), ctx = cvs.getContext('2d'), logBox = document.getElementById('log');
 let W, H;
 function resize() {
   W = window.innerWidth; H = window.innerHeight;
   const dpr = window.devicePixelRatio || 1;
-  cvs.width = W * dpr; cvs.height = H * dpr; cvs.style.width = W+'px'; cvs.style.height = H+'px'; ctx.scale(dpr, dpr);
+  cvs.width = W * dpr; cvs.height = H * dpr; cvs.style.width = W+'px'; cvs.style.height = H+'px';
+  // 【致命黑屏修复】使用 setTransform 覆盖，防止手机端触发多次导致画面放大飞出屏幕
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 window.addEventListener('resize', resize); resize();
 
 const TILE = 60, MAP_W = 20, MAP_H = 15, FOV = 250, ANG = Math.PI/1.5;
-// 地图: 0空地, 1墙, 2加固, 3木墙, 4门(未破), 5破门, 6目标
+// 地图: 0空地, 1墙, 2加固, 3木墙, 4门, 5破门, 6目标
 const map = Array(MAP_H).fill(0).map(() => Array(MAP_W).fill(0));
 for(let r=0; r<MAP_H; r++) for(let c=0; c<MAP_W; c++) map[r][c] = (r<2||r>12||c<2||c>17) ? 1 : 0;
 for(let c=2; c<18; c++) { map[6][c] = 1; map[10][c] = 1; }
@@ -36,13 +38,16 @@ map[6][6] = 3; map[6][12] = 2; map[10][4] = 4; map[10][16] = 4; map[4][8] = 4; m
 
 function addLog(t, c) { let d = document.createElement('div'); d.className = 'msg '+c; d.innerText = '> '+t; logBox.insertBefore(d, logBox.firstChild); if(logBox.children.length>8) logBox.lastChild.remove(); }
 
-let units = [], bullets = [], particles = [], shake = 0;
+let units = [], bullets = [], particles = [], tracers = [], shake = 0;
 function init() {
   units = [
-    { team:'atk', name:'Ash', x:1*TILE, y:12*TILE, hp:100, ang:-Math.PI/4, cd:0, color:'#00f0ff', path:[{r:10,c:4},{r:8,c:4},{r:8,c:10}] },
-    { team:'atk', name:'Thermite', x:1*TILE, y:7*TILE, hp:100, ang:0, cd:0, color:'#00f0ff', path:[{r:6,c:6},{r:6,c:10}] },
-    { team:'def', name:'Doc', x:4*TILE, y:4*TILE, hp:100, ang:Math.PI/2, cd:0, color:'#ff4655' },
-    { team:'def', name:'Bandit', x:12*TILE, y:8*TILE, hp:100, ang:-Math.PI/2, cd:0, color:'#ff4655' }
+    // Ash 从下方门进入
+    { team:'atk', name:'Ash', x:4*TILE+30, y:11*TILE+30, hp:100, ang:-Math.PI/2, cd:0, color:'#00f0ff', path:[{r:10,c:4},{r:7,c:4},{r:7,c:10}] },
+    // Thermite 从上方门进入
+    { team:'atk', name:'Thermite', x:8*TILE+30, y:3*TILE+30, hp:100, ang:Math.PI/2, cd:0, color:'#00f0ff', path:[{r:4,c:8},{r:8,c:8},{r:8,c:12}] },
+    // 防守方
+    { team:'def', name:'Doc', x:5*TILE+30, y:5*TILE+30, hp:100, ang:Math.PI/2, cd:0, color:'#ff4655' },
+    { team:'def', name:'Bandit', x:12*TILE+30, y:8*TILE+30, hp:100, ang:-Math.PI/2, cd:0, color:'#ff4655' }
   ];
 }
 
@@ -55,7 +60,7 @@ function isBlocked(x1, y1, x2, y2) {
     let c = Math.floor(cx/TILE), r = Math.floor(cy/TILE);
     if(r<0||r>=MAP_H||c<0||c>=MAP_W) return true;
     let t = map[r][c];
-    if(t===1||t===2||t===3||t===4) return true;
+    if(t===1||t===2||t===3||t===4) return true; // 实体墙和门挡视线
   }
   return false;
 }
@@ -78,37 +83,48 @@ function update(dt) {
     });
 
     if(target) {
-      // 交火（缓慢点射，一击毙命）
-      let idealAng = Math.atan2(target.y-u.y, target.x-u.x);
-      u.ang = idealAng; // 瞬间转身
+      u.ang = Math.atan2(target.y-u.y, target.x-u.x);
       if(u.cd <= 0) {
         bullets.push({x:u.x, y:u.y, vx:Math.cos(u.ang)*800, vy:Math.sin(u.ang)*800, team:u.team});
-        u.cd = 0.8; // 0.8秒开一枪
-        shake = 4;
+        tracers.push({x1:u.x, y1:u.y, x2:u.x+Math.cos(u.ang)*100, y2:u.y+Math.sin(u.ang)*100, life:0.05});
+        u.cd = 0.8; // 缓慢点射
+        shake = 3;
       }
     } else if (u.team === 'atk' && u.path && u.path.length > 0) {
-      // 战术移动
       let node = u.path[0];
       let tx = node.c*TILE+TILE/2, ty = node.r*TILE+TILE/2;
       let dx = tx-u.x, dy = ty-u.y, dist = Math.hypot(dx, dy);
       u.ang = Math.atan2(dy, dx);
       
-      if(dist < 5) {
+      if(dist < 10) {
         let c = Math.floor(u.x/TILE), r = Math.floor(u.y/TILE);
+        // 如果当前是门，停下来破门
         if(map[r][c] === 4) {
-          // 破门
-          map[r][c] = 5; addLog(u.name+' 突入房间', 'item'); u.cd = 1;
+          u.isBreaching = (u.isBreaching || 0) + dt;
+          if(u.isBreaching > 1.5) { // 破门需1.5秒
+            map[r][c] = 5; addLog(u.name+' 突入房间', 'item'); u.isBreaching = 0;
+          }
         } else {
           u.path.shift();
         }
       } else {
-        u.x += (dx/dist) * 40 * dt; // 缓慢移动
-        u.y += (dy/dist) * 40 * dt;
+        // 缓慢移动，加入碰撞防穿模
+        let spd = 35 * dt;
+        let nx = u.x + (dx/dist) * spd;
+        let ny = u.y + (dy/dist) * spd;
+        let nc = Math.floor(nx/TILE), nr = Math.floor(ny/TILE);
+        
+        if(map[nr] && (map[nr][nc] === 0 || map[nr][nc] === 4 || map[nr][nc] === 6)) {
+          u.x = nx; u.y = ny;
+        } else {
+          let cx = Math.floor(u.x/TILE), cy = Math.floor(u.y/TILE);
+          if(map[cy] && (map[cy][nc] === 0 || map[cy][nc] === 4)) u.x = nx;
+          else if(map[nr] && (map[nr][cx] === 0 || map[nr][cx] === 4)) u.y = ny;
+        }
       }
     }
   });
 
-  // 子弹
   for(let i=bullets.length-1; i>=0; i--) {
     let b = bullets[i]; b.x += b.vx*dt; b.y += b.vy*dt;
     let c = Math.floor(b.x/TILE), r = Math.floor(b.y/TILE);
@@ -116,7 +132,86 @@ function update(dt) {
       for(let k=0;k<4;k++) particles.push({x:b.x,y:b.y,vx:(Math.random()-0.5)*80,vy:(Math.random()-0.5)*80,life:0.2,color:'#fff'});
       bullets.splice(i,1); continue;
     }
-    
     let hit = false;
     units.forEach(u => {
       if(u.team !== b.team && u.hp > 0 && Math.hypot(b.x-u.x, b.y-u.y) < 15) {
+        u.hp -= 100; hit = true; // 一枪毙命
+        if(u.hp <= 0) addLog(u.name + ' 阵亡', u.team==='atk'?'def':'atk');
+      }
+    });
+    if(hit) bullets.splice(i,1);
+  }
+
+  for(let i=tracers.length-1; i>=0; i--) { tracers[i].life -= dt; if(tracers[i].life<=0) tracers.splice(i,1); }
+  for(let i=particles.length-1; i>=0; i--) { let p = particles[i]; p.x += p.vx*dt; p.y += p.vy*dt; p.life -= dt; if(p.life <= 0) particles.splice(i,1); }
+}
+
+function draw() {
+  ctx.fillStyle = '#05080a'; ctx.fillRect(0,0,W,H);
+  ctx.save();
+  
+  // 镜头锁定中心
+  let camX = 10*TILE - W/2, camY = 7.5*TILE - H/2;
+  ctx.translate(-camX + (Math.random()-0.5)*shake, -camY + (Math.random()-0.5)*shake);
+
+  // 画地图网格与实体
+  for(let r=0; r<MAP_H; r++) for(let c=0; c<MAP_W; c++) {
+    let t = map[r][c], x = c*TILE, y = r*TILE;
+    if(t===0||t===5||t===6) {
+      ctx.strokeStyle = '#1a202c'; ctx.strokeRect(x,y,TILE,TILE); // 地板网格
+      if(t===6) { ctx.fillStyle='#ff4655'; ctx.font='10px monospace'; ctx.fillText('OBJ', x+5, y+20); }
+    }
+    if(t===1) { ctx.fillStyle = '#2d3748'; ctx.fillRect(x,y,TILE,TILE); }
+    if(t===2) { ctx.fillStyle = '#4a5568'; ctx.fillRect(x,y,TILE,TILE); ctx.strokeStyle='#ffb800'; ctx.lineWidth=2; ctx.strokeRect(x+4,y+4,TILE-8,TILE-8); }
+    if(t===3) { ctx.fillStyle = '#4a2c1b'; ctx.fillRect(x,y,TILE,TILE); }
+    if(t===4) { ctx.fillStyle = '#6b3f26'; ctx.fillRect(x,y+TILE/2-4,TILE,8); } // 门
+  }
+
+  // 画视野扇形 (核心战术遮挡)
+  units.forEach(u => {
+    if(u.hp <= 0) return;
+    ctx.beginPath(); ctx.moveTo(u.x, u.y);
+    let startA = u.ang - ANG/2;
+    for(let i=0; i<=30; i++) {
+      let a = startA + (i/30)*ANG, dx = Math.cos(a), dy = Math.sin(a), dist = 0, hit = false;
+      while(dist < FOV && !hit) {
+        dist += 10;
+        let c = Math.floor((u.x + dx*dist)/TILE), r = Math.floor((u.y + dy*dist)/TILE);
+        if(!map[r]||map[r][c]===1||map[r][c]===2||map[r][c]===3||map[r][c]===4) hit = true;
+      }
+      ctx.lineTo(u.x + dx*dist, u.y + dy*dist);
+    }
+    ctx.closePath();
+    // 淡淡的一层视野光晕
+    ctx.fillStyle = u.color === '#00f0ff' ? 'rgba(0,240,255,0.05)' : 'rgba(255,70,85,0.05)';
+    ctx.fill();
+    ctx.strokeStyle = u.color === '#00f0ff' ? 'rgba(0,240,255,0.2)' : 'rgba(255,70,85,0.2)';
+    ctx.stroke();
+  });
+
+  // 子弹轨迹
+  tracers.forEach(t => {
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(t.x1, t.y1); ctx.lineTo(t.x2, t.y2); ctx.stroke();
+  });
+  particles.forEach(p => { ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, 3, 3); });
+
+  // 画角色 (极致纯粹的圆圈)
+  units.forEach(u => {
+    if(u.hp <= 0) return;
+    ctx.beginPath(); ctx.arc(u.x, u.y, 12, 0, Math.PI*2); ctx.strokeStyle = u.color; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = u.color; ctx.font = '11px monospace'; ctx.fillText(u.name, u.x-12, u.y-18);
+    if(u.isBreaching > 0) { ctx.fillStyle = '#ffb800'; ctx.fillText('破门中...', u.x-18, u.y-32); }
+  });
+
+  ctx.restore();
+}
+
+function loop(t) {
+  let dt = Math.min((t-lastTime)/1000, 0.1) || 0.016;
+  lastTime = t; update(dt); draw(); requestAnimationFrame(loop);
+}
+init(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
