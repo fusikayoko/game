@@ -1,416 +1,122 @@
 <!doctype html>
-<html lang="zh-CN">
+<html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>彩虹六号：战术视野</title>
+<title>彩虹六号：战术雷达</title>
 <style>
   body { margin: 0; background: #05080a; overflow: hidden; color: #fff; font-family: monospace; }
   canvas { display: block; width: 100vw; height: 100vh; }
-  #log { position: fixed; left: 10px; bottom: 10px; width: 300px; height: 140px; background: rgba(5, 10, 15, 0.9); border-left: 2px solid #00f0ff; padding: 10px; font-size: 12px; overflow: hidden; pointer-events: none; display: flex; flex-direction: column-reverse; }
-  .msg { margin-bottom: 5px; color: #8899a6; }
-  .msg.atk { color: #00f0ff; }
-  .msg.def { color: #ff4655; }
-  .msg.item { color: #f0b232; }
+  #log { position: fixed; left: 10px; bottom: 10px; width: 300px; height: 120px; background: rgba(0,0,0,0.8); border-left: 2px solid #00f0ff; padding: 10px; font-size: 12px; display: flex; flex-direction: column-reverse; }
+  .msg { margin-bottom: 4px; color: #aaa; }
+  .msg.atk { color: #00f0ff; } .msg.def { color: #ff4655; } .msg.item { color: #ffb800; }
 </style>
 </head>
 <body>
 <canvas id="cvs"></canvas>
-<div id="log"><div class="msg item">> 战术系统启动，视线阻断已生效。</div></div>
-
+<div id="log"><div class="msg item">> 战术行动开始，视线已锁定。</div></div>
 <script>
-window.onerror = function(msg) {
-  document.getElementById('log').innerHTML = "<div class='msg def'>崩溃: " + msg + "</div>";
-  return false;
-};
-
-const cvs = document.getElementById('cvs');
-const ctx = cvs.getContext('2d');
-const logBox = document.getElementById('log');
+window.onerror = function(m) { document.getElementById('log').innerHTML = "<div class='msg def'>崩溃: "+m+"</div>"; return false; };
+const cvs = document.getElementById('cvs'), ctx = cvs.getContext('2d'), logBox = document.getElementById('log');
 let W, H;
 function resize() {
   W = window.innerWidth; H = window.innerHeight;
   const dpr = window.devicePixelRatio || 1;
-  cvs.width = W * dpr; cvs.height = H * dpr;
-  cvs.style.width = W + 'px'; cvs.style.height = H + 'px';
-  ctx.scale(dpr, dpr);
+  cvs.width = W * dpr; cvs.height = H * dpr; cvs.style.width = W+'px'; cvs.style.height = H+'px'; ctx.scale(dpr, dpr);
 }
 window.addEventListener('resize', resize); resize();
 
-// ================= 核心参数 =================
-const TILE = 60; 
-const MAP_W = 20, MAP_H = 15;
-const FOV_RADIUS = 250; // 视野半径
-const FOV_ANGLE = Math.PI / 1.5; // 视野夹角 (约120度)
+const TILE = 60, MAP_W = 20, MAP_H = 15, FOV = 250, ANG = Math.PI/1.5;
+// 地图: 0空地, 1墙, 2加固, 3木墙, 4门(未破), 5破门, 6目标
+const map = Array(MAP_H).fill(0).map(() => Array(MAP_W).fill(0));
+for(let r=0; r<MAP_H; r++) for(let c=0; c<MAP_W; c++) map[r][c] = (r<2||r>12||c<2||c>17) ? 1 : 0;
+for(let c=2; c<18; c++) { map[6][c] = 1; map[10][c] = 1; }
+for(let r=2; r<13; r++) { map[r][8] = 1; map[r][14] = 1; }
+map[6][6] = 3; map[6][12] = 2; map[10][4] = 4; map[10][16] = 4; map[4][8] = 4; map[12][14] = 4;
 
-// 0=空地, 1=墙, 2=加固墙, 3=木墙, 4=门, 6=目标
-const map = Array(MAP_H).fill(0).map(() => Array(MAP_W).fill(1));
-const doors = {}; // 门的破坏状态 {"r,c": {hp: 100, broken: false}}
+function addLog(t, c) { let d = document.createElement('div'); d.className = 'msg '+c; d.innerText = '> '+t; logBox.insertBefore(d, logBox.firstChild); if(logBox.children.length>8) logBox.lastChild.remove(); }
 
-// 构建房屋
-function buildMap() {
-  for(let r=2; r<MAP_H-2; r++) for(let c=2; c<MAP_W-2; c++) map[r][c] = 0;
-  for(let c=2; c<MAP_W-2; c++) { map[4][c] = 1; map[10][c] = 1; }
-  for(let r=2; r<MAP_H-2; r++) { map[r][7] = 1; map[r][13] = 1; }
-  
-  // 开墙
-  map[4][5] = 4; map[4][10] = 2; map[4][15] = 3;
-  map[10][5] = 4; map[10][10] = 2; map[10][15] = 4;
-  map[6][7] = 4; map[8][13] = 4;
-  
-  // 内部掩体
-  map[6][5] = 1; map[8][10] = 1; map[2][12] = 1;
-  map[2][5] = 6; map[12][10] = 6;
-
-  // 初始化门
-  for(let r=0; r<MAP_H; r++) for(let c=0; c<MAP_W; c++) {
-    if(map[r][c] === 4) doors[r+','+c] = { hp: 100, broken: false };
-  }
-}
-buildMap();
-
-// ================= 实体与状态 =================
-let agents = [], enemies = [], bullets = [], particles = [], projectiles = [];
-let time = 0, gameOver = false, camera = { x: 0, y: 0, shake: 0 };
-
-function addLog(text, type='atk') {
-  const d = document.createElement('div');
-  d.className = 'msg ' + type; d.innerText = '> ' + text;
-  logBox.insertBefore(d, logBox.firstChild);
-  if(logBox.children.length > 10) logBox.removeChild(logBox.lastChild);
-}
-
+let units = [], bullets = [], particles = [], shake = 0;
 function init() {
-  agents = [
-    { name: 'Ash', x: 1*TILE, y: 12*TILE, hp: 100, color: '#00f0ff', angle: -Math.PI/4, cd: 0, target: {r: 2, c: 5} },
-    { name: 'Thermite', x: 1*TILE, y: 7*TILE, hp: 100, color: '#00f0ff', angle: 0, cd: 0, target: {r: 8, c: 10} }
-  ];
-  enemies = [
-    { name: 'Bandit', x: 10*TILE, y: 6*TILE, hp: 100, color: '#ff4655', angle: Math.PI, cd: 0 },
-    { name: 'Doc', x: 5*TILE, y: 8*TILE, hp: 100, color: '#ff4655', angle: 0, cd: 0 }
+  units = [
+    { team:'atk', name:'Ash', x:1*TILE, y:12*TILE, hp:100, ang:-Math.PI/4, cd:0, color:'#00f0ff', path:[{r:10,c:4},{r:8,c:4},{r:8,c:10}] },
+    { team:'atk', name:'Thermite', x:1*TILE, y:7*TILE, hp:100, ang:0, cd:0, color:'#00f0ff', path:[{r:6,c:6},{r:6,c:10}] },
+    { team:'def', name:'Doc', x:4*TILE, y:4*TILE, hp:100, ang:Math.PI/2, cd:0, color:'#ff4655' },
+    { team:'def', name:'Bandit', x:12*TILE, y:8*TILE, hp:100, ang:-Math.PI/2, cd:0, color:'#ff4655' }
   ];
 }
 
-// ================= 视线与寻路算法 =================
-// 射线检测：判断两点之间是否有实体阻挡
 function isBlocked(x1, y1, x2, y2) {
-  let dx = x2 - x1, dy = y2 - y1;
-  let dist = Math.hypot(dx, dy);
-  let steps = Math.ceil(dist / 10);
-  if(steps === 0) return false;
-  dx /= steps; dy /= steps;
-  let cx = x1, cy = y1;
+  let dx = x2-x1, dy = y2-y1, dist = Math.hypot(dx, dy), steps = Math.ceil(dist/10);
+  if(steps===0) return false;
+  dx/=steps; dy/=steps;
   for(let i=1; i<steps; i++) {
-    cx += dx; cy += dy;
+    let cx = x1 + dx*i, cy = y1 + dy*i;
     let c = Math.floor(cx/TILE), r = Math.floor(cy/TILE);
     if(r<0||r>=MAP_H||c<0||c>=MAP_W) return true;
     let t = map[r][c];
-    if(t === 1 || t === 2 || t === 3) return true; // 实体墙挡视线
-    if(t === 4 && !doors[r+','+c].broken) return true; // 完整的门挡视线
+    if(t===1||t===2||t===3||t===4) return true;
   }
   return false;
 }
 
-// A* 简易寻路
-function getPath(startR, startC, endR, endC) {
-  let open = [{r: startR, c: startC, g: 0, h: 0, p: null}];
-  let closed = new Set();
-  
-  while(open.length > 0) {
-    open.sort((a,b) => (a.g + a.h) - (b.g + b.h));
-    let curr = open.shift();
-    let key = curr.r + ',' + curr.c;
-    if(curr.r === endR && curr.c === endC) {
-      let path = [];
-      while(curr) { path.push({x: curr.c*TILE+TILE/2, y: curr.r*TILE+TILE/2}); curr = curr.p; }
-      return path.reverse();
-    }
-    if(closed.has(key)) continue;
-    closed.add(key);
-
-    [[1,0],[-1,0],[0,1],[0,-1]].forEach(d => {
-      let nr = curr.r + d[0], nc = curr.c + d[1];
-      if(nr>=0 && nr<MAP_H && nc>=0 && nc<MAP_W) {
-        let t = map[nr][nc];
-        if(t === 0 || t === 6 || (t === 4 && doors[nr+','+nc].broken)) {
-          if(!closed.has(nr+','+nc)) {
-            open.push({r: nr, c: nc, g: curr.g + 1, h: Math.abs(nr-endR)+Math.abs(nc-endC), p: curr});
-          }
-        }
-      }
-    });
-  }
-  return []; // 无路可走
-}
-
-// ================= 更新逻辑 =================
 let lastTime = 0;
 function update(dt) {
-  if(gameOver) return;
-  time += dt;
-  
-  let fx = 7*TILE, fy = 7*TILE;
-  camera.x += (fx - W/2 - camera.x) * 3 * dt;
-  camera.y += (fy - H/2 - camera.y) * 3 * dt;
-  if (camera.shake > 0) camera.shake -= dt * 60;
+  if(shake>0) shake-=dt*60;
 
-  // 干员 AI
-  agents.forEach(a => {
-    if(a.hp <= 0) return;
-    a.cd -= dt;
+  units.forEach(u => {
+    if(u.hp <= 0) return;
+    u.cd -= dt;
 
-    let visibleEnemies = enemies.filter(e => e.hp > 0 && !isBlocked(a.x, a.y, e.x, e.y));
-    let target = visibleEnemies[0];
-
-    if (target) {
-      // 有视野，转身开火
-      a.angle = Math.atan2(target.y - a.y, target.x - a.x);
-      if (a.cd <= 0) {
-        bullets.push({ x: a.x, y: a.y, vx: Math.cos(a.angle)*900, vy: Math.sin(a.angle)*900, team: 'atk' });
-        a.cd = 0.15;
-        camera.shake = 4;
+    // 视野索敌
+    let target = null, minD = 9999;
+    units.forEach(e => {
+      if(e.team !== u.team && e.hp > 0 && !isBlocked(u.x, u.y, e.x, e.y)) {
+        let d = Math.hypot(e.x-u.x, e.y-u.y);
+        if(d < FOV && d < minD) { minD = d; target = e; }
       }
-    } else if (!a.path || a.path.length === 0) {
-      // 没视野，寻找路径去目标点
-      let sr = Math.floor(a.y/TILE), sc = Math.floor(a.x/TILE);
-      a.path = getPath(sr, sc, a.target.r, a.target.c);
-      if(a.path && a.path.length > 0) a.path.shift(); // 丢掉当前所在格子
-    } else {
-      // 沿路径移动
-      let node = a.path[0];
-      if(!node) return;
-      let dx = node.x - a.x, dy = node.y - a.y;
-      let dist = Math.hypot(dx, dy);
-      a.angle = Math.atan2(dy, dx);
-      
-      if (dist < 10) {
-        // 到达节点，检测是否是需要破坏的门/墙
-        let c = Math.floor(a.x/TILE), r = Math.floor(a.y/TILE);
-        let nextC = Math.floor(node.x/TILE), nextR = Math.floor(node.y/TILE);
-        let t = map[nextR] && map[nextR][nextC];
-        
-        // 如果是没开的门，停下来破门
-        if (t === 4 && !doors[nextR+','+nextC].broken) {
-           if (a.cd <= 0) {
-             a.isBreaching = true;
-             doors[nextR+','+nextC].hp -= 50;
-             if(doors[nextR+','+nextC].hp <= 0) {
-               doors[nextR+','+nextC].broken = true;
-               addLog(`干员破门进入`, 'item');
-               a.isBreaching = false;
-             }
-             a.cd = 0.5; // 破门动作耗时
-           }
-        } else {
-           a.path.shift(); // 通过节点
-        }
-      } else if (!a.isBreaching) {
-        // 向前走
-        a.x += (dx/dist) * 80 * dt;
-        a.y += (dy/dist) * 80 * dt;
-      }
-    }
-  });
-
-  // 防守方 AI
-  enemies.forEach(e => {
-    if(e.hp <= 0) return;
-    e.cd -= dt;
-    let visibleAgents = agents.filter(a => a.hp > 0 && !isBlocked(e.x, e.y, a.x, a.y));
-    let target = visibleAgents[0];
+    });
 
     if(target) {
-      e.angle = Math.atan2(target.y - e.y, target.x - e.x);
-      if(e.cd <= 0) {
-        bullets.push({ x: e.x, y: e.y, vx: Math.cos(e.angle)*800, vy: Math.sin(e.angle)*800, team: 'def' });
-        e.cd = 0.3;
+      // 交火（缓慢点射，一击毙命）
+      let idealAng = Math.atan2(target.y-u.y, target.x-u.x);
+      u.ang = idealAng; // 瞬间转身
+      if(u.cd <= 0) {
+        bullets.push({x:u.x, y:u.y, vx:Math.cos(u.ang)*800, vy:Math.sin(u.ang)*800, team:u.team});
+        u.cd = 0.8; // 0.8秒开一枪
+        shake = 4;
+      }
+    } else if (u.team === 'atk' && u.path && u.path.length > 0) {
+      // 战术移动
+      let node = u.path[0];
+      let tx = node.c*TILE+TILE/2, ty = node.r*TILE+TILE/2;
+      let dx = tx-u.x, dy = ty-u.y, dist = Math.hypot(dx, dy);
+      u.ang = Math.atan2(dy, dx);
+      
+      if(dist < 5) {
+        let c = Math.floor(u.x/TILE), r = Math.floor(u.y/TILE);
+        if(map[r][c] === 4) {
+          // 破门
+          map[r][c] = 5; addLog(u.name+' 突入房间', 'item'); u.cd = 1;
+        } else {
+          u.path.shift();
+        }
+      } else {
+        u.x += (dx/dist) * 40 * dt; // 缓慢移动
+        u.y += (dy/dist) * 40 * dt;
       }
     }
   });
 
   // 子弹
   for(let i=bullets.length-1; i>=0; i--) {
-    let b = bullets[i];
-    b.x += b.vx * dt; b.y += b.vy * dt;
-    
+    let b = bullets[i]; b.x += b.vx*dt; b.y += b.vy*dt;
     let c = Math.floor(b.x/TILE), r = Math.floor(b.y/TILE);
-    let t = map[r] ? map[r][c] : 1;
-    
-    // 打到墙或未破的门
-    if (t === 1 || t === 2 || t === 3 || (t === 4 && !doors[r+','+c].broken)) {
-      for(let k=0; k<5; k++) particles.push({x: b.x, y: b.y, vx: (Math.random()-0.5)*100, vy: (Math.random()-0.5)*100, life: 0.2, color: '#fff'});
-      bullets.splice(i, 1); continue;
+    if(!map[r] || map[r][c] === 1 || map[r][c] === 2 || map[r][c] === 3 || map[r][c] === 4) {
+      for(let k=0;k<4;k++) particles.push({x:b.x,y:b.y,vx:(Math.random()-0.5)*80,vy:(Math.random()-0.5)*80,life:0.2,color:'#fff'});
+      bullets.splice(i,1); continue;
     }
-
-    // 命中判定
+    
     let hit = false;
-    if(b.team === 'atk') {
-      enemies.forEach(e => { if(e.hp > 0 && Math.hypot(b.x-e.x, b.y-e.y) < 15) { e.hp -= 15; hit = true; if(e.hp<=0) addLog(`击杀了 ${e.name}`, 'atk'); } });
-    } else {
-      agents.forEach(a => { if(a.hp > 0 && Math.hypot(b.x-a.x, b.y-a.y) < 15) { a.hp -= 10; hit = true; if(a.hp<=0) addLog(`干员 ${a.name} 阵亡`, 'def'); } });
-    }
-    if(hit) bullets.splice(i, 1);
-  }
-
-  // 粒子
-  for(let i=particles.length-1; i>=0; i--) {
-    let p = particles[i];
-    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
-    if(p.life <= 0) particles.splice(i, 1);
-  }
-
-  if(enemies.every(e => e.hp <= 0)) { gameOver = true; addLog('区域已安全。', 'item'); }
-  if(agents.every(a => a.hp <= 0)) { gameOver = true; addLog('任务失败。', 'def'); }
-}
-
-// ================= 渲染 =================
-function draw() {
-  ctx.fillStyle = '#05080a'; ctx.fillRect(0, 0, W, H);
-  
-  ctx.save();
-  let sx = (Math.random() - 0.5) * camera.shake;
-  let sy = (Math.random() - 0.5) * camera.shake;
-  ctx.translate(-camera.x + sx, -camera.y + sy);
-
-  // 画地图
-  for(let r=0; r<MAP_H; r++) {
-    for(let c=0; c<MAP_W; c++) {
-      let t = map[r][c], x = c*TILE, y = r*TILE;
-      // 地板网格
-      if(t === 0 || t === 6) {
-        ctx.strokeStyle = '#1f242d'; ctx.lineWidth = 1;
-        ctx.strokeRect(x, y, TILE, TILE);
-        if(t === 6) { ctx.fillStyle = '#ff4655'; ctx.font = 'bold 12px monospace'; ctx.fillText('OBJ', x+5, y+20); }
-      }
-      // 墙体
-      if(t === 1) { ctx.fillStyle = '#2d3748'; ctx.fillRect(x, y, TILE, TILE); }
-      if(t === 2) { 
-        ctx.fillStyle = '#4a5568'; ctx.fillRect(x, y, TILE, TILE);
-        ctx.strokeStyle = '#f0b232'; ctx.lineWidth = 3; ctx.strokeRect(x+5, y+5, TILE-10, TILE-10); 
-      }
-      if(t === 3) { ctx.fillStyle = '#4a2c1b'; ctx.fillRect(x, y, TILE, TILE); }
-      // 门
-      if(t === 4) {
-        let d = doors[r+','+c];
-        if(d.broken) {
-          ctx.strokeStyle = '#5c4a3d'; ctx.lineWidth = 2; ctx.strokeRect(x, y, TILE, TILE);
-          // 画门框碎片
-          ctx.fillStyle = '#4a2c1b'; ctx.fillRect(x, y, 10, 10); ctx.fillRect(x+TILE-10, y+TILE-10, 10, 10);
-        } else {
-          ctx.fillStyle = '#6b3f26'; ctx.fillRect(x, y+TILE/2-6, TILE, 12);
-          ctx.fillStyle = '#f0b232'; ctx.fillRect(x+TILE-10, y+TILE/2-4, 8, 8); // 门把手
-        }
-      }
-    }
-  }
-
-  // 画视野多边形 (Raycasting)
-  function drawFOV(ent, isAtk) {
-    if(ent.hp <= 0) return;
-    ctx.beginPath();
-    ctx.moveTo(ent.x, ent.y);
-    
-    let rays = 40;
-    let startA = ent.angle - FOV_ANGLE/2;
-    let endA = ent.angle + FOV_ANGLE/2;
-    
-    // 发射射线计算多边形
-    for(let i=0; i<=rays; i++) {
-      let a = startA + (i/rays) * FOV_ANGLE;
-      let dx = Math.cos(a), dy = Math.sin(a);
-      let dist = 0, hit = false;
-      
-      while(dist < FOV_RADIUS && !hit) {
-        dist += 10;
-        let cx = ent.x + dx * dist, cy = ent.y + dy * dist;
-        let c = Math.floor(cx/TILE), r = Math.floor(cy/TILE);
-        if (r<0||r>=MAP_H||c<0||c>=MAP_W) { hit = true; break; }
-        let t = map[r][c];
-        if (t === 1 || t === 2 || t === 3 || (t === 4 && !doors[r+','+c].broken)) {
-          hit = true;
-        }
-      }
-      ctx.lineTo(ent.x + dx * dist, ent.y + dy * dist);
-    }
-    ctx.closePath();
-    
-    // 填充半透明视野，增加战术感
-    if(isAtk) {
-      ctx.fillStyle = 'rgba(0, 240, 255, 0.05)';
-      ctx.strokeStyle = 'rgba(0, 240, 255, 0.3)';
-    } else {
-      ctx.fillStyle = 'rgba(255, 70, 85, 0.05)';
-      ctx.strokeStyle = 'rgba(255, 70, 85, 0.3)';
-    }
-    ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
-
-  agents.forEach(a => drawFOV(a, true));
-  enemies.forEach(e => drawFOV(e, false));
-
-  // 画粒子
-  particles.forEach(p => {
-    ctx.fillStyle = p.color;
-    ctx.globalAlpha = p.life / 0.2;
-    ctx.fillRect(p.x, p.y, 3, 3);
-    ctx.globalAlpha = 1;
-  });
-
-  // 画子弹
-  bullets.forEach(b => {
-    ctx.strokeStyle = b.team === 'atk' ? '#00f0ff' : '#ff4655';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(b.x, b.y);
-    ctx.lineTo(b.x - b.vx*0.02, b.y - b.vy*0.02);
-    ctx.stroke();
-  });
-
-  // 画人 (空心圆)
-  function drawUnit(u, isAtk) {
-    if(u.hp <= 0) return;
-    ctx.beginPath();
-    ctx.arc(u.x, u.y, 14, 0, Math.PI*2);
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    ctx.fill();
-    ctx.strokeStyle = u.color;
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // 朝向指示器
-    ctx.beginPath();
-    ctx.moveTo(u.x + Math.cos(u.angle)*10, u.y + Math.sin(u.angle)*10);
-    ctx.lineTo(u.x + Math.cos(u.angle)*22, u.y + Math.sin(u.angle)*22);
-    ctx.stroke();
-
-    // 名字和破门状态
-    ctx.fillStyle = u.color;
-    ctx.font = '12px monospace';
-    ctx.fillText(u.name, u.x - 12, u.y - 22);
-    if(u.isBreaching) {
-      ctx.fillStyle = '#f0b232';
-      ctx.fillText('破门中...', u.x - 20, u.y - 38);
-    }
-  }
-
-  agents.forEach(a => drawUnit(a, true));
-  enemies.forEach(e => drawUnit(e, false));
-
-  ctx.restore();
-}
-
-function loop(t) {
-  let dt = Math.min((t - lastTime)/1000, 0.1) || 0.016;
-  lastTime = t;
-  update(dt);
-  draw();
-  requestAnimationFrame(loop);
-}
-
-init();
-requestAnimationFrame(loop);
-</script>
-</body>
-</html>
+    units.forEach(u => {
+      if(u.team !== b.team && u.hp > 0 && Math.hypot(b.x-u.x, b.y-u.y) < 15) {
