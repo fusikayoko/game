@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>彩虹六号：自动围攻</title>
+<style>
+  body{margin:0;background:#111;color:#eee;font-family:"Microsoft YaHei",sans-serif;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;background:#1a1c23}
+  #log{position:fixed;left:20px;bottom:20px;width:320px;height:200px;
+    background:rgba(0,0,0,0.7);border-left:4px solid #00f0ff;padding:10px;
+    font-size:13px;overflow-y:hidden;display:flex;flex-direction:column-reverse;}
+  .msg{margin-bottom:8px;animation:fadein 0.3s;}
+  .msg.atk{color:#00f0ff;}
+  .msg.def{color:#ff4655;}
+  .msg.item{color:#ffb800;}
+  @keyframes fadein{from{opacity:0;transform:translateX(-10px)}to{opacity:1;transform:translateX(0)}}
+  #title{position:fixed;top:20px;left:20px;font-size:24px;font-weight:900;color:#fff;
+    text-shadow:0 0 10px #00f0ff;letter-spacing:2px;pointer-events:none;}
+</style>
+</head>
+<body>
+<div id="title">RAINBOW SIX : AUTO SIEGE</div>
+<canvas id="cvs"></canvas>
+<div id="log"></div>
+
+<script>
+const cvs = document.getElementById('cvs');
+const ctx = cvs.getContext('2d');
+const logBox = document.getElementById('log');
+
+let W, H, DPR;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  cvs.width = W * DPR; cvs.height = H * DPR;
+  cvs.style.width = W + 'px'; cvs.style.height = H + 'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize); resize();
+
+const TAU = Math.PI * 2;
+const rand = (a,b)=>a+Math.random()*(b-a);
+const dist = (a,b)=>Math.hypot(a.x-b.x, a.y-b.y);
+
+// 战术地图 (0=地板, 1=墙, 2=加固墙, 3=门, 4=目标点)
+const MAP_SIZE = 40;
+const TILE = 40;
+const map = Array(MAP_SIZE).fill(0).map(()=>Array(MAP_SIZE).fill(0));
+
+// 绘制房屋结构
+function buildMap() {
+  // 外墙
+  for(let i=10;i<=30;i++){ map[10][i]=1; map[30][i]=1; map[i][10]=1; map[i][30]=1; }
+  // 内墙
+  for(let i=15;i<=25;i++){ map[20][i]=1; map[i][20]=1; }
+  // 门和突破口
+  map[20][20]=0; map[10][20]=3; map[30][20]=3; map[20][10]=3; map[20][30]=3;
+  map[15][20]=2; map[25][20]=2; // 加固墙
+  // 目标点
+  map[13][13]=4; map[27][27]=4;
+}
+buildMap();
+
+// 状态变量
+let particles = [], bullets = [], agents = [], enemies = [];
+let gameState = 'playing', camera = {x:0, y:0};
+
+// 添加日志
+function addLog(text, type='atk') {
+  const div = document.createElement('div');
+  div.className = 'msg ' + type;
+  div.innerText = '> ' + text;
+  logBox.prepend(div);
+  if(logBox.children.length > 8) logBox.lastChild.remove();
+}
+
+// 寻路简易版 (直线走向目标点，遇到墙停下)
+function moveTowards(ent, tx, ty, speed, dt) {
+  let dx = tx - ent.x, dy = ty - ent.y;
+  let d = Math.hypot(dx, dy);
+  if(d < 5) return true;
+  
+  let nx = ent.x + (dx/d) * speed * dt;
+  let ny = ent.y + (dy/d) * speed * dt;
+  
+  // 简单碰撞检测 (检测像素对应的网格)
+  let col = Math.floor(nx / TILE), row = Math.floor(ny / TILE);
+  if(map[row] && map[row][col] === 0 || map[row][col] === 4) {
+    ent.x = nx; ent.y = ny;
+  } else {
+    // 被墙挡住
+    let cx = Math.floor(ent.x / TILE), cy = Math.floor(ent.y / TILE);
+    if(map[cy][Math.floor(nx / TILE)] === 0) ent.x = nx;
+    else if(map[Math.floor(ny / TILE)][cx] === 0) ent.y = ny;
+  }
+  return false;
+}
+
+// 初始化实体
+function init() {
+  agents = [
+    {id:1, name:'Ash', x:11*TILE, y:15*TILE, hp:100, state:'move', target:{x:28*TILE, y:28*TILE}, color:'#00f0ff', cd:0},
+    {id:2, name:'Thermite', x:11*TILE, y:17*TILE, hp:100, state:'move', target:{x:28*TILE, y:25*TILE}, color:'#00f0ff', cd:0},
+    {id:3, name:'Thatcher', x:11*TILE, y:23*TILE, hp:100, state:'move', target:{x:25*TILE, y:25*TILE}, color:'#00f0ff', cd:0},
+    {id:4, name:'Fuze', x:11*TILE, y:25*TILE, hp:100, state:'move', target:{x:25*TILE, y:28*TILE}, color:'#00f0ff', cd:0}
+  ];
+  enemies = [
+    {id:1, x:18*TILE, y:18*TILE, hp:100, state:'hold', target:null, color:'#ff4655', cd:0},
+    {id:2, x:22*TILE, y:22*TILE, hp:100, state:'hold', target:null, color:'#ff4655', cd:0},
+    {id:3, x:28*TILE, y:28*TILE, hp:100, state:'hold', target:null, color:'#ff4655', cd:0}
+  ];
+}
+
+// 投掷物爆炸
+function explosion(x, y, color, radius, isFlash) {
+  for(let i=0;i<30;i++){
+    let a = rand(0, TAU), spd = rand(50, 300);
+    particles.push({x, y, vx:Math.cos(a)*spd, vy:Math.sin(a)*spd, life:rand(0.2,0.6), max:0.6, color, size:rand(2,6)});
+  }
+  // 闪光或者伤害效果
+  if(isFlash) {
+    addLog('闪光弹致盲！', 'item');
+    enemies.forEach(e => {
+      if(dist({x,y}, e) < radius) e.blind = 3; // 致盲3秒
+    });
+  } else {
+    addLog('C2炸药爆破！墙体被破坏！', 'item');
+    for(let i=-2;i<=2;i++) for(let j=-2;j<=2;j++) {
+        let col = Math.floor(x/TILE) + i, row = Math.floor(y/TILE) + j;
+        if(map[row] && map[row][col] === 1 || map[row][col] === 2) map[row][col] = 0;
+    }
+  }
+}
+
+// 逻辑更新
+let lastTime = 0;
+function update(dt) {
+  if(gameState !== 'playing') return;
+
+  // 更新粒子
+  for(let i=particles.length-1; i>=0; i--) {
+    let p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    if(p.life <= 0) particles.splice(i, 1);
+  }
+  // 更新子弹
+  for(let
