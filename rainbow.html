@@ -1,356 +1,127 @@
 <!doctype html>
-<html lang="zh-CN">
+<html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>彩虹六号：自动围攻</title>
+<title>彩六自动围攻 - 极简版</title>
 <style>
-  body{margin:0;background:#111;color:#eee;font-family:sans-serif;overflow:hidden}
-  canvas{display:block;position:fixed;top:0;left:0;background:#1a1c23}
-  #log{position:fixed;left:10px;bottom:10px;width:280px;height:150px;
-    background:rgba(0,0,0,0.85);border-left:4px solid #00f0ff;padding:10px;
-    font-size:12px;overflow-y:hidden;display:flex;flex-direction:column-reverse;
-    border-radius:4px;}
-  .msg{margin-bottom:6px;line-height:1.4;font-weight:bold;}
-  .msg.atk{color:#00f0ff;}
-  .msg.def{color:#ff4655;}
-  .msg.item{color:#ffb800;}
-  #title{position:fixed;top:15px;left:15px;font-size:20px;font-weight:900;color:#fff;
-    text-shadow:0 0 10px #00f0ff;letter-spacing:2px;pointer-events:none;}
+  body{margin:0;background:#1a1c23;overflow:hidden;color:#fff;font-family:sans-serif;}
+  canvas{display:block;width:100vw;height:100vh}
+  #log{position:fixed;left:10px;bottom:10px;width:280px;height:120px;background:rgba(0,0,0,0.8);border-left:4px solid #00f0ff;padding:10px;font-size:14px;overflow:hidden;pointer-events:none;}
 </style>
 </head>
 <body>
-<div id="title">RAINBOW SIX : AUTO SIEGE</div>
 <canvas id="cvs"></canvas>
-<div id="log"></div>
+<div id="log">游戏正在加载...<br></div>
 
 <script>
-// ========== 防白屏报错捕获 ==========
+// 如果出错，直接在网页上显示红字
 window.onerror = function(msg, url, line) {
-  var logBox = document.getElementById('log');
-  if(logBox) {
-    var div = document.createElement('div');
-    div.className = 'msg def';
-    div.innerText = '错误: ' + msg + ' (行:' + line + ')';
-    logBox.appendChild(div);
-  }
+  document.getElementById('log').innerHTML = "<span style='color:red;font-size:18px'>报错: " + msg + " (行:" + line + ")</span>";
   return false;
 };
 
-const cvs = document.getElementById('cvs');
-const ctx = cvs.getContext('2d');
-const logBox = document.getElementById('log');
+var cvs = document.getElementById('cvs');
+var ctx = cvs.getContext('2d');
+var W = window.innerWidth, H = window.innerHeight;
+cvs.width = W; cvs.height = H;
 
-let W, H;
-function resize() {
-  W = window.innerWidth; H = window.innerHeight;
-  const dpr = window.devicePixelRatio || 1;
-  cvs.width = W * dpr; cvs.height = H * dpr;
-  cvs.style.width = W + 'px'; cvs.style.height = H + 'px';
-  ctx.scale(dpr, dpr);
-}
-window.addEventListener('resize', resize); resize();
+var logBox = document.getElementById('log');
 
-const TAU = Math.PI * 2;
-const TILE = 40;
-const MAP_SIZE = 40;
-let camera = {x: 20*TILE - W/2, y: 20*TILE - H/2};
+var atk = [
+  {x: 50, y: 100, color: '#00f0ff', name: 'Ash'},
+  {x: 50, y: 200, color: '#00f0ff', name: 'Thermite'}
+];
+var def = [
+  {x: W - 50, y: 150, color: '#ff4655', name: 'Bandit'}
+];
+var bullets = [];
+var timer = 0;
 
-// 地图数据: 0地板 1外墙 2加固墙 3门 4目标点
-const map = [];
-for(let i=0; i<MAP_SIZE; i++) {
-  map[i] = [];
-  for(let j=0; j<MAP_SIZE; j++) map[i][j] = 0;
-}
-// 建房子
-for(let i=10;i<=30;i++){ 
-  map[i][10] = 1; map[i][30] = 1; 
-  map[10][i] = 1; map[30][i] = 1; 
-}
-// 内墙十字
-for(let i=11;i<=29;i++){ map[i][20] = 1; map[20][i] = 1; }
-// 门 (清除墙面)
-map[10][20] = 3; map[30][20] = 3; map[20][10] = 3; map[20][30] = 3;
-map[20][20] = 3; // 中心走廊
-// 加固墙
-map[15][20] = 2; map[25][20] = 2; map[20][15] = 2; map[20][25] = 2;
-// 目标点
-map[13][13] = 4; map[27][27] = 4;
-
-let particles = [];
-let bullets = [];
-let agents = [];
-let enemies = [];
-let gameState = 'playing';
-
-function addLog(text, type) {
-  const div = document.createElement('div');
-  div.className = 'msg ' + (type || 'atk');
-  div.innerText = '> ' + text;
-  logBox.insertBefore(div, logBox.firstChild);
-  if(logBox.children.length > 8) logBox.removeChild(logBox.lastChild);
-}
-
-// 安全寻路函数 (修复除以零bug)
-function moveTowards(ent, tx, ty, speed, dt) {
-  let dx = tx - ent.x, dy = ty - ent.y;
-  let d = Math.sqrt(dx*dx + dy*dy);
-  if(d < 5) return true;
+function update() {
+  timer++;
   
-  let nx = ent.x + (dx/d) * speed * dt;
-  let ny = ent.y + (dy/d) * speed * dt;
+  // 进攻方移动和射击
+  for(var i=0; i<atk.length; i++) {
+    var a = atk[i];
+    var target = def[0];
+    if(target) {
+      var dx = target.x - a.x;
+      var dy = target.y - a.y;
+      var dist = Math.sqrt(dx*dx + dy*dy);
+      
+      if(dist > 150) {
+        a.x += (dx/dist) * 1.5;
+        a.y += (dy/dist) * 1.5;
+      } else if (timer % 10 === 0) {
+        bullets.push({x: a.x, y: a.y, tx: dx, ty: dy, color: '#00f0ff', speed: 5});
+      }
+    }
+  }
   
-  let col = Math.floor(nx / TILE), row = Math.floor(ny / TILE);
-  if(row < 0 || row >= MAP_SIZE || col < 0 || col >= MAP_SIZE) return false;
-
-  let wall = map[row][col];
-  if (wall === 0 || wall === 3 || wall === 4) {
-    ent.x = nx; ent.y = ny;
-  } else {
-    // 遇到墙，尝试贴着墙滑行 (防止卡死)
-    let cx = Math.floor(ent.x / TILE), cy = Math.floor(ent.y / TILE);
-    let nextX = Math.floor(nx / TILE), nextY = Math.floor(ny / TILE);
-    if (map[cy] && (map[cy][nextX] === 0 || map[cy][nextX] === 3)) ent.x = nx;
-    else if (map[nextY] && (map[nextY][cx] === 0 || map[nextY][cx] === 3)) ent.y = ny;
+  // 防守方射击
+  for(var j=0; j<def.length; j++) {
+    var d = def[j];
+    if (timer % 20 === 0) {
+      var targetA = atk[0];
+      if(targetA) {
+        var dx2 = targetA.x - d.x;
+        var dy2 = targetA.y - d.y;
+        bullets.push({x: d.x, y: d.y, tx: dx2, ty: dy2, color: '#ff4655', speed: 4});
+      }
+    }
   }
-  return false;
-}
 
-// 初始化干员
-function init() {
-  agents = [
-    {name:'Ash', x:20*TILE, y:7*TILE, hp:100, target:{x:20*TILE, y:20*TILE}, color:'#00f0ff', cd:0},
-    {name:'Thermite', x:7*TILE, y:20*TILE, hp:100, target:{x:20*TILE, y:20*TILE}, color:'#00f0ff', cd:0},
-    {name:'Thatcher', x:20*TILE, y:33*TILE, hp:100, target:{x:20*TILE, y:20*TILE}, color:'#00f0ff', cd:0},
-    {name:'Fuze', x:33*TILE, y:20*TILE, hp:100, target:{x:20*TILE, y:20*TILE}, color:'#00f0ff', cd:0}
-  ];
-  enemies = [
-    {x:22*TILE, y:23*TILE, hp:100, color:'#ff4655', cd:0, blind:0},
-    {x:25*TILE, y:25*TILE, hp:100, color:'#ff4655', cd:0, blind:0},
-    {x:17*TILE, y:17*TILE, hp:100, color:'#ff4655', cd:0, blind:0}
-  ];
-}
-
-// 爆炸特效
-function explosion(x, y, color, isFlash) {
-  for(let i=0;i<40;i++){
-    let a = Math.random() * TAU, spd = 50 + Math.random() * 250;
-    particles.push({x, y, vx:Math.cos(a)*spd, vy:Math.sin(a)*spd, life:0.5, max:0.5, color, size:4});
-  }
-  if(isFlash) {
-    addLog('Thatcher 闪光弹致盲！', 'item');
-    enemies.forEach(e => { if(e.blind !== undefined) e.blind = 3; });
-  } else {
-    addLog('Thermite C2 爆破成功！', 'item');
-    // 炸开周围 3x3 的墙
-    let c = Math.floor(x/TILE), r = Math.floor(y/TILE);
-    for(let i=-1;i<=1;i++) for(let j=-1;j<=1;j++) {
-        if(map[r+i] && map[r+i][c+j] === 2) map[r+i][c+j] = 0;
+  // 子弹移动
+  for(var k=bullets.length-1; k>=0; k--) {
+    var b = bullets[k];
+    var len = Math.sqrt(b.tx*b.tx + b.ty*b.ty);
+    b.x += (b.tx/len) * b.speed;
+    b.y += (b.ty/len) * b.speed;
+    if(b.x < 0 || b.x > W || b.y < 0 || b.y > H) {
+      bullets.splice(k, 1);
     }
   }
 }
 
-let lastTime = 0;
-function update(dt) {
-  if(gameState !== 'playing') return;
-
-  // 更新粒子
-  for(let i=particles.length-1; i>=0; i--) {
-    let p = particles[i];
-    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
-    if(p.life <= 0) particles.splice(i, 1);
-  }
-
-  // 更新子弹
-  for(let i=bullets.length-1; i>=0; i--) {
-    let b = bullets[i];
-    b.x += b.vx * dt; b.y += b.vy * dt;
-    b.life -= dt;
-    
-    if(b.team === 'enemy') {
-      agents.forEach(a => {
-        if(a.hp > 0 && Math.hypot(b.x-a.x, b.y-a.y) < 15) { a.hp -= b.dmg; b.life = 0; }
-      });
-    } else {
-      for(let j=enemies.length-1; j>=0; j--) {
-        let e = enemies[j];
-        if(Math.hypot(b.x-e.x, b.y-e.y) < 15) {
-          e.hp -= b.dmg; b.life = 0;
-          if(e.hp <= 0) {
-            addLog('干员击杀了防守方', 'atk');
-            enemies.splice(j, 1);
-          }
-          break;
-        }
-      }
-    }
-    if(b.life <= 0) bullets.splice(i, 1);
-  }
-
-  // 镜头跟随小队
-  let avgX = 20*TILE, avgY = 20*TILE;
-  let aliveAgents = agents.filter(a => a.hp > 0);
-  if(aliveAgents.length > 0) {
-    avgX = aliveAgents.reduce((s, a) => s + a.x, 0) / aliveAgents.length;
-    avgY = aliveAgents.reduce((s, a) => s + a.y, 0) / aliveAgents.length;
-  }
-  camera.x += (avgX - W/2 - camera.x) * 2 * dt;
-  camera.y += (avgY - H/2 - camera.y) * 2 * dt;
-
-  // 干员 AI
-  agents.forEach(a => {
-    if(a.hp <= 0) return;
-    a.cd -= dt;
-
-    // 寻找敌人
-    let nearEnemy = null, minDist = 9999;
-    enemies.forEach(e => {
-      let d = Math.hypot(a.x-e.x, a.y-e.y);
-      if(d < minDist) { minDist = d; nearEnemy = e; }
-    });
-
-    // 射击
-    if(nearEnemy && minDist < 300) {
-      let ang = Math.atan2(nearEnemy.y - a.y, nearEnemy.x - a.x);
-      if(a.cd <= 0) {
-        bullets.push({x:a.x, y:a.y, vx:Math.cos(ang)*800, vy:Math.sin(ang)*800, life:1, team:'atk', dmg:20});
-        a.cd = 0.2;
-      }
-    } else {
-      // 战术移动
-      let arrived = moveTowards(a, a.target.x, a.target.y, 90, dt);
-      if(arrived) {
-        // 到达中心点，准备执行战术
-        a.target.x = (a.name === 'Fuze') ? 17*TILE : 23*TILE;
-        a.target.y = 23*TILE;
-        
-        // 触发特殊技能
-        if(a.name === 'Thermite') {
-          explosion(20*TILE, 15*TILE, '#ffb800', false);
-          a.name = 'Thermite (已完成)';
-        }
-        if(a.name === 'Thatcher') {
-          explosion(20*TILE, 25*TILE, '#ffffff', true);
-          a.name = 'Thatcher (已完成)';
-        }
-      }
-    }
-  });
-
-  // 防守方 AI
-  enemies.forEach(e => {
-    if(e.hp <= 0) return;
-    if(e.blind > 0) { e.blind -= dt; return; }
-    e.cd -= dt;
-
-    let target = null, minD = 9999;
-    agents.forEach(a => {
-      if(a.hp <= 0) return;
-      let d = Math.hypot(e.x-a.x, e.y-a.y);
-      if(d < minD) { minD = d; target = a; }
-    });
-
-    if(target && minD < 350) {
-      let ang = Math.atan2(target.y - e.y, target.x - e.x);
-      if(e.cd <= 0) {
-        bullets.push({x:e.x, y:e.y, vx:Math.cos(ang)*600, vy:Math.sin(ang)*600, life:1, team:'enemy', dmg:10});
-        e.cd = 0.5;
-      }
-    }
-  });
-
-  // 游戏结算
-  if(agents.every(a => a.hp <= 0)) {
-    gameState = 'defeat';
-    addLog('干员全员阵亡，攻坚失败', 'def');
-  }
-  if(enemies.length === 0) {
-    gameState = 'victory';
-    addLog('敌方全灭，区域已安全', 'atk');
-  }
-}
-
-function render() {
+function draw() {
+  // 背景
   ctx.fillStyle = '#1a1c23';
   ctx.fillRect(0, 0, W, H);
+
+  // 画一堵墙(掩体)
+  ctx.fillStyle = '#333';
+  ctx.fillRect(W/2 - 20, 0, 40, H/2 - 50);
+  ctx.fillRect(W/2 - 20, H/2 + 50, 40, H/2);
+
+  // 画子弹
+  for(var i=0; i<bullets.length; i++) {
+    var b = bullets[i];
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 4, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // 画人
+  function drawChar(c) {
+    ctx.fillStyle = c.color;
+    ctx.beginPath(); ctx.arc(c.x, c.y, 12, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '14px sans-serif'; ctx.fillText(c.name, c.x-15, c.y-20);
+  }
   
-  ctx.save();
-  ctx.translate(-camera.x, -camera.y);
-
-  // 绘制地图
-  for(let r=0; r<MAP_SIZE; r++){
-    for(let c=0; c<MAP_SIZE; c++){
-      let t = map[r][c], x = c*TILE, y = r*TILE;
-      if(t === 1) { 
-        ctx.fillStyle = '#333'; ctx.fillRect(x, y, TILE, TILE);
-        ctx.strokeStyle = '#111'; ctx.strokeRect(x, y, TILE, TILE);
-      } else if(t === 2) { 
-        ctx.fillStyle = '#2a303d'; ctx.fillRect(x, y, TILE, TILE);
-        ctx.strokeStyle = '#5a6b8c'; ctx.lineWidth=2; ctx.strokeRect(x+2, y+2, TILE-4, TILE-4);
-      } else if(t === 3) { 
-        ctx.fillStyle = '#ffb800'; ctx.fillRect(x, y+TILE/2-2, TILE, 4);
-      } else if(t === 4) { 
-        ctx.fillStyle = 'rgba(255,70,85,0.1)'; ctx.fillRect(x, y, TILE, TILE);
-        ctx.fillStyle = '#ff4655'; ctx.font = 'bold 12px sans-serif'; ctx.fillText('OBJ', x+8, y+24);
-      } else { 
-        ctx.fillStyle = '#252830'; ctx.fillRect(x, y, TILE, TILE);
-        ctx.strokeStyle = '#1f2229'; ctx.strokeRect(x, y, TILE, TILE);
-      }
-    }
-  }
-
-  // 绘制子弹
-  bullets.forEach(b => {
-    ctx.fillStyle = b.team === 'atk' ? '#00f0ff' : '#ff4655';
-    ctx.beginPath(); ctx.arc(b.x, b.y, 3, 0, TAU); ctx.fill();
-  });
-
-  // 绘制粒子
-  particles.forEach(p => {
-    ctx.fillStyle = p.color;
-    ctx.globalAlpha = Math.max(0, p.life / p.max);
-    ctx.fillRect(p.x, p.y, p.size, p.size);
-    ctx.globalAlpha = 1;
-  });
-
-  // 绘制角色
-  function drawUnit(u, color) {
-    ctx.fillStyle = color; 
-    ctx.beginPath(); ctx.arc(u.x, u.y, 12, 0, TAU); ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
-    
-    if(u.hp < 100 && u.hp > 0) {
-      ctx.fillStyle = '#000'; ctx.fillRect(u.x-15, u.y-25, 30, 4);
-      ctx.fillStyle = color; ctx.fillRect(u.x-15, u.y-25, 30 * (u.hp/100), 4);
-    }
-    if(u.blind > 0) {
-      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(u.x, u.y, 18, 0, TAU); ctx.fill();
-      ctx.fillStyle = '#000'; ctx.font='bold 10px sans-serif'; ctx.fillText('致盲', u.x-12, u.y+4);
-    }
-    if(u.name && u.hp > 0) {
-      ctx.fillStyle = '#fff'; ctx.font = '10px sans-serif';
-      ctx.textAlign = 'center'; ctx.fillText(u.name, u.x, u.y - 18);
-      ctx.textAlign = 'left';
-    }
-  }
-
-  agents.forEach(a => drawUnit(a, a.color));
-  enemies.forEach(e => drawUnit(e, e.color));
-
-  ctx.restore();
+  atk.forEach(drawChar);
+  def.forEach(drawChar);
 }
 
-function loop(t) {
-  let dt = Math.min((t - lastTime) / 1000, 0.1) || 0.016;
-  lastTime = t;
-  update(dt);
-  render();
+function loop() {
+  update();
+  draw();
   requestAnimationFrame(loop);
 }
 
-init();
-addLog('干员已就位，开始攻坚。', 'atk');
-requestAnimationFrame(loop);
+logBox.innerHTML = "<span style='color:#00f0ff'>游戏启动成功！蓝方正在冲锋。</span>";
+loop();
 </script>
 </body>
 </html>
